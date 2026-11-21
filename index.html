@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Claim to Fame Metrics</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --ink:#15181d; --mute:#667085; --line:#e4e7ec; --pos:#0f9960; --neg:#d1453b; --acc:#3b5bdb; }
+  @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --bg:#0f1115; --card:#181b21; --ink:#e8eaed; --mute:#98a2b3; --line:#2a2f37; --pos:#3ecf8e; --neg:#ff6b61; --acc:#7c96ff; } }
+  :root[data-theme="dark"] { --bg:#0f1115; --card:#181b21; --ink:#e8eaed; --mute:#98a2b3; --line:#2a2f37; --pos:#3ecf8e; --neg:#ff6b61; --acc:#7c96ff; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
+  main { max-width:1180px; margin:0 auto; padding:20px 16px 48px; }
+  header { display:flex; flex-wrap:wrap; gap:12px; align-items:center; justify-content:space-between; margin-bottom:16px; }
+  h1 { font-size:20px; margin:0; } h2 { font-size:14px; margin:0 0 10px; color:var(--mute); font-weight:600; text-transform:uppercase; letter-spacing:.04em; }
+  select { font:inherit; padding:6px 10px; border-radius:8px; border:1px solid var(--line); background:var(--card); color:var(--ink); }
+  .meta { color:var(--mute); font-size:12px; }
+  .grid { display:grid; gap:12px; }
+  .kpis { grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); margin-bottom:12px; }
+  .two { grid-template-columns:1fr; } @media (min-width:900px){ .two { grid-template-columns:1fr 1fr; } }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px; min-width:0; }
+  .k { color:var(--mute); font-size:12px; } .v { font-size:24px; font-weight:700; font-variant-numeric:tabular-nums; margin-top:2px; } .s { color:var(--mute); font-size:12px; }
+  .pos { color:var(--pos); } .neg { color:var(--neg); }
+  table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; }
+  th, td { text-align:right; padding:6px 8px; border-bottom:1px solid var(--line); white-space:nowrap; }
+  th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align:left; }
+  tr.me td { font-weight:700; background:color-mix(in srgb, var(--acc) 10%, transparent); }
+  .scroll { overflow-x:auto; }
+  canvas { max-height:300px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div><h1>Claim to Fame · team metrics</h1><div class="meta" id="meta">loading…</div></div>
+    <label>Team <select id="team"></select></label>
+  </header>
+
+  <section class="grid kpis" id="kpis"></section>
+
+  <section class="grid two">
+    <div class="card"><h2>Net per game</h2><canvas id="perGame"></canvas></div>
+    <div class="card"><h2>Cumulative net vs top 5</h2><canvas id="cum"></canvas></div>
+  </section>
+
+  <section class="grid two" style="margin-top:12px">
+    <div class="card scroll"><h2>Standings</h2><table id="standings"></table></div>
+    <div class="card scroll"><h2>Net vs each opponent</h2><table id="matchup"></table></div>
+  </section>
+</main>
+<script>
+const $ = s => document.querySelector(s);
+const api = (ep, p = {}) => fetch(`/api/lb?ep=${ep}&` + new URLSearchParams(p)).then(r => r.json());
+const fmt = n => (n == null ? "–" : Math.round(n).toLocaleString("en-US"));
+const pct = (a, b) => (b ? (100 * a / b).toFixed(0) + "%" : "–");
+const cls = n => (n >= 0 ? "pos" : "neg");
+const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+let team = new URLSearchParams(location.search).get("team") || "alpha";
+let charts = {};
+
+function chart(id, cfg) { charts[id]?.destroy(); charts[id] = new Chart($(id), cfg); }
+
+async function load() {
+  const [st, mx, perf, mu] = await Promise.all([
+    api("standings"), api("matrix", { game_limit: 200 }), api("performance", { team }), api("matchup", { team }),
+  ]);
+  const rows = st.items || [];
+  const sel = $("#team");
+  if (!sel.options.length) {
+    rows.forEach(r => sel.add(new Option(r.team_name, r.team_name)));
+    sel.onchange = () => { team = sel.value; history.replaceState(null, "", "?team=" + encodeURIComponent(team)); load(); };
+  }
+  sel.value = team;
+  const me = rows.find(r => r.team_name === team) || {};
+  const myCells = (mx.items || []).find(r => r.team_name === team)?.cells || [];
+  const p = perf || {};
+
+  $("#kpis").innerHTML = [
+    ["Rank", `#${me.rank ?? "–"}`, `of ${rows.length} teams`],
+    ["Net", `<span class="${cls(me.net)}">${fmt(me.net)}</span>`, `gap to #1: ${fmt((rows[0]?.net ?? 0) - (me.net ?? 0))}`],
+    ["Income", fmt(me.income), "as handyman"],
+    ["Costs", fmt(me.costs), "as insurer"],
+    ["Our bills accepted", pct(p.issued_accepted, p.issued_count), `${p.issued_accepted ?? "–"} / ${p.issued_count ?? "–"}`],
+    ["Right accepts", pct(p.reviewed_accepted_right, p.reviewed_count), `${p.reviewed_accepted_right ?? "–"} fair bills paid`],
+    ["Fraud paid", `<span class="neg">${p.reviewed_accepted_wrong ?? "–"}</span>`, "inflated bills we accepted"],
+    ["Penalties", `<span class="neg">${p.reviewed_penalties ?? "–"}</span>`, "fair bills we rejected (1.5×)"],
+    ["Fraud caught", `<span class="pos">${p.reviewed_correct_rejections ?? "–"}</span>`, "correct rejections"],
+    ["Games played", myCells.length, `last: ${fmt(myCells.at(-1))}`],
+  ].map(([k, v, s]) => `<div class="card"><div class="k">${k}</div><div class="v">${v}</div><div class="s">${s}</div></div>`).join("");
+
+  const labels = myCells.map((_, i) => "G" + (i + 1));
+  const grid = { color: css("--line") }, ticks = { color: css("--mute") };
+  chart("#perGame", { type: "bar", data: { labels, datasets: [{ data: myCells, backgroundColor: myCells.map(v => v >= 0 ? css("--pos") : css("--neg")) }] },
+    options: { plugins: { legend: { display: false } }, scales: { x: { grid, ticks }, y: { grid, ticks } } } });
+
+  const top = (mx.items || []).slice().sort((a, b) => b.total - a.total).slice(0, 5);
+  if (!top.find(r => r.team_name === team)) { const m = (mx.items || []).find(r => r.team_name === team); if (m) top.push(m); }
+  const palette = ["#3b5bdb", "#e8590c", "#0ca678", "#ae3ec9", "#f08c00", "#868e96"];
+  chart("#cum", { type: "line", data: { labels, datasets: top.map((r, i) => {
+      let s = 0; const me = r.team_name === team;
+      return { label: r.team_name, data: r.cells.map(v => (s += v)), borderColor: me ? css("--acc") : palette[(i + 1) % palette.length], borderWidth: me ? 3 : 1.5, pointRadius: 0, tension: .2 };
+    }) }, options: { plugins: { legend: { labels: { color: css("--mute"), boxWidth: 12 } } }, scales: { x: { grid, ticks }, y: { grid, ticks } } } });
+
+  $("#standings").innerHTML = "<tr><th>#</th><th>Team</th><th>Income</th><th>Costs</th><th>Net</th></tr>" +
+    rows.map(r => `<tr class="${r.team_name === team ? "me" : ""}"><td>${r.rank}</td><td>${r.team_name}</td><td>${fmt(r.income)}</td><td>${fmt(r.costs)}</td><td class="${cls(r.net)}">${fmt(r.net)}</td></tr>`).join("");
+
+  const mrows = (mu.items || []).slice().sort((a, b) => a.total - b.total);
+  $("#matchup").innerHTML = "<tr><th>Opponent</th><th></th><th>Net</th><th>Last game</th></tr>" +
+    mrows.map(r => `<tr><td>${r.opponent}</td><td></td><td class="${cls(r.total)}">${fmt(r.total)}</td><td class="${cls(r.cells.at(-1))}">${fmt(r.cells.at(-1))}</td></tr>`).join("");
+
+  $("#meta").textContent = `Live from the public QuantCo leaderboard · ${myCells.length} games · updated ${new Date().toLocaleTimeString()} · refreshes every 60 s`;
+}
+load().catch(e => $("#meta").textContent = "Could not load data: " + e);
+setInterval(() => load().catch(() => {}), 60000);
+</script>
+</body>
+</html>
