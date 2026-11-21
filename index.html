@@ -28,7 +28,17 @@
   tr.me td { font-weight:700; background:color-mix(in srgb, var(--acc) 10%, transparent); }
   .scroll { overflow-x:auto; }
   canvas { max-height:300px; }
+  #why td.txt { white-space:normal; text-align:left; min-width:360px; }
+  #why tr.g { cursor:pointer; } #why tr.g:hover > td { background:color-mix(in srgb, var(--acc) 6%, transparent); }
+  #why tr.d > td { background:var(--bg); padding:8px 8px 12px; text-align:left; white-space:normal; }
+  .tag { display:inline-block; padding:1px 8px; border-radius:999px; font-size:11px; font-weight:700; }
+  .tag.win { background:color-mix(in srgb, var(--pos) 18%, transparent); color:var(--pos); }
+  .tag.loss { background:color-mix(in srgb, var(--neg) 18%, transparent); color:var(--neg); }
+  table.why-lines th, table.why-lines td { font-size:12px; padding:4px 6px; }
+  table.why-lines td.it { white-space:normal; max-width:260px; text-align:left; }
+  ul.r { margin:8px 0 0 18px; padding:0; } ul.r li { margin:3px 0; white-space:normal; }
 </style>
+<script src="why.js"></script>
 </head>
 <body>
 <main>
@@ -47,6 +57,13 @@
   <section class="grid two" style="margin-top:12px">
     <div class="card scroll"><h2>Standings</h2><table id="standings"></table></div>
     <div class="card scroll"><h2>Net vs each opponent</h2><table id="matchup"></table></div>
+  </section>
+
+  <section class="card" style="margin-top:12px" id="whyCard">
+    <h2>Why we won or lost each game</h2>
+    <div class="meta" id="whyMeta">loading…</div>
+    <section class="grid kpis" id="leaks" style="margin:10px 0"></section>
+    <div class="scroll"><table id="why"></table></div>
   </section>
 </main>
 <script>
@@ -110,7 +127,103 @@ async function load() {
     mrows.map(r => `<tr><td>${r.opponent}</td><td></td><td class="${cls(r.total)}">${fmt(r.total)}</td><td class="${cls(r.cells.at(-1))}">${fmt(r.cells.at(-1))}</td></tr>`).join("");
 
   $("#meta").textContent = `Live from the public QuantCo leaderboard · ${myCells.length} games · updated ${new Date().toLocaleTimeString()} · refreshes every 60 s`;
+  loadWhy(mx).catch(e => $("#whyMeta").textContent = "Could not load the game analysis: " + e);
 }
+
+// ---------- Why we won or lost: our OWN transactions only (fair-play rule), plus the public per-game matrix ----------
+const OWN = "alpha";
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const txCache = new Map();            // finished games never change
+let gameLog = {}, logAt = 0, whyState = null;
+const openGames = new Set();
+
+async function ownTx(g) {
+  if (txCache.has(g)) return txCache.get(g);
+  let rows = [], p = 1;
+  for (;;) {
+    const d = await api("transactions", { game_id: g, page: p });   // the proxy forces team=alpha
+    rows = rows.concat(d.items || []);
+    if (!d.total_pages || p >= d.total_pages) break;
+    p++;
+  }
+  txCache.set(g, rows);
+  return rows;
+}
+
+async function loadWhy(mx) {
+  if (team !== OWN) {
+    $("#whyMeta").textContent = `Only shown for our own team (${OWN}): it is built from our own transactions, never another team's.`;
+    $("#leaks").innerHTML = ""; $("#why").innerHTML = ""; return;
+  }
+  if (Date.now() - logAt > 120000) {
+    try { gameLog = C2FWhy.parseGameLog(await fetch("/api/lb?ep=gamelog").then(r => (r.ok ? r.text() : ""))); logAt = Date.now(); } catch (e) {}
+  }
+  const ids = mx.game_ids || [];
+  const todo = ids.filter(g => !txCache.has(g));
+  for (let i = 0; i < todo.length; i += 4) await Promise.all(todo.slice(i, i + 4).map(ownTx));
+  const games = ids.map(g => C2FWhy.analyseGame(g, txCache.get(g) || [], OWN, gameLog[g]));
+  const items = mx.items || [], mine = items.find(r => r.team_name === OWN)?.cells || [];
+  const ctx = ids.map((g, i) => {
+    const col = items.map(r => ({ t: r.team_name, v: r.cells[i] })).filter(c => c.v != null).sort((a, b) => b.v - a.v);
+    return { rank: col.findIndex(c => c.t === OWN) + 1, n: col.length, best: col[0], board: mine[i] };
+  });
+  whyState = { games, ctx };
+  renderWhy();
+}
+
+function renderWhy() {
+  const { games, ctx } = whyState;
+  const L = C2FWhy.leaks(games);
+  const k = (t, v, s, c = "neg") => `<div class="card"><div class="k">${t}</div><div class="v ${c}">${v}</div><div class="s">${s}</div></div>`;
+  $("#leaks").innerHTML = [
+    (() => { let n = 0, z = 0; for (const G of games) for (const x of G.lines) if (x.verdict === "OVERSHOT") { n += x.n; z += x.rej0; }
+      return k("Overshot lines", L.overshoot[0], `our bill was above t: ${z} of ${n} insurers paid 0 (lax ones still paid ${fmt(L.windfall[1])})`); })(),
+    k("Left on the table", fmt(-L.undershoot[1]), `fair bills priced below a proven t (${L.undershoot[0]} lines, lower bound)`),
+    k("Pure penalties", fmt(-L.penalty[1]), `0.5× extra on fair bills we rejected (${L.penalty[0]} lines)`),
+    k("Paid for inflated bills", fmt(-L.inflated[1]), `bills at or above our own rejected price (${L.inflated[0]} lines)`),
+    k("Missed covered lines", fmt(-L.missed[1]), `we billed 0 but the line was covered (${L.missed[0]})`),
+    k("Accepted, unclear", fmt(L.unk[1]), `${L.unk[0]} accepted bills our own rows cannot classify`, ""),
+  ].join("");
+  const mism = games.filter((G, i) => ctx[i].board != null && Math.abs(G.net - ctx[i].board) > 1).map(G => G.game);
+  $("#whyMeta").textContent = `Built only from our own transactions (fair-play rule) plus our GAME_LOG.md. ` +
+    `A 1.5× payment proves a bill was fair (a ≤ t); a 0 rejection proves it was above t. "≥" figures are lower bounds. Click a game for the line view.` +
+    (mism.length ? ` ⚠ net differs from the leaderboard for games ${mism.join(", ")}` : ` Nets match the leaderboard.`);
+  let html = `<tr><th>Game</th><th>Result</th><th>Net</th><th>Earned</th><th>Paid</th><th>Rank</th><th>Best in game</th><th style="text-align:left">Why</th></tr>`;
+  for (let i = games.length - 1; i >= 0; i--) {
+    const G = games[i], c = ctx[i], win = G.net >= 0;
+    html += `<tr class="g" data-g="${G.game}"><td>${openGames.has(G.game) ? "▾" : "▸"} G${G.game}</td>` +
+      `<td><span class="tag ${win ? "win" : "loss"}">${win ? "WIN" : "LOSS"}</span></td>` +
+      `<td class="${cls(G.net)}">${fmt(G.net)}</td><td>${fmt(G.inc)}</td><td>${fmt(G.cost)}</td>` +
+      `<td>${c.rank || "–"}/${c.n}</td><td>${c.best ? `${esc(c.best.t)} ${fmt(c.best.v)}` : "–"}</td>` +
+      `<td class="txt">${C2FWhy.headline(G).map(esc).join("<br>") || "–"}</td></tr>`;
+    if (openGames.has(G.game)) html += detailRow(G);
+  }
+  $("#why").innerHTML = html;
+}
+
+function detailRow(G) {
+  const rows = G.lines.map(x => {
+    const bill = x.a === 0 ? "no bill" : `${x.paid} paid · ${x.paid15} ×1.5 · ${x.rej0} ✗`;
+    const t = x.lo > 0 || isFinite(x.hi) ? `${x.lo > 0 ? fmt(x.lo) + " ≤ " : ""}t${isFinite(x.hi) ? " < " + fmt(x.hi) : ""}` : "–";
+    const got = `${x.accN} acc ${fmt(x.acc)}` + (x.penN ? ` · ${x.penN} pen ${fmt(x.pen)}` : "") + (x.rejN ? ` · ${x.rejN} rej` : "");
+    return `<tr><td>L${x.L}</td><td class="it">${esc(x.item)}</td><td>${fmt(x.a)}${x.median ? ` <span class="s">(med ${fmt(x.median)})</span>` : ""}</td>` +
+      `<td>${bill}</td><td>${fmt(x.inc)}</td><td>${t}</td><td>${got}</td><td>${x.infl ? fmt(x.infl) : "–"}</td>` +
+      `<td class="${cls(x.net)}">${fmt(x.net)}</td><td>${x.verdict}</td></tr>`;
+  }).join("");
+  const notes = G.reasons.map(r => `<li class="${r.eur < 0 ? "neg" : "pos"}">${esc(r.label)}: ${esc(r.text)}</li>`).join("");
+  const ins = C2FWhy.insurerSummary(G);
+  return `<tr class="d"><td colspan="8"><div class="scroll"><table class="why-lines">` +
+    `<tr><th>Line</th><th>Item</th><th>Our a</th><th>Our bill</th><th>Earned</th><th>t (our rows)</th><th>Bills we got</th><th>Provably above t</th><th>Line net</th><th>Verdict</th></tr>` +
+    `${rows}</table></div><ul class="r">${notes}${ins ? `<li>${esc(ins)}</li>` : ""}</ul></td></tr>`;
+}
+
+document.addEventListener("click", e => {
+  const tr = e.target.closest && e.target.closest("#why tr.g");
+  if (!tr || !whyState) return;
+  const g = +tr.dataset.g;
+  openGames.has(g) ? openGames.delete(g) : openGames.add(g);
+  renderWhy();
+});
 load().catch(e => $("#meta").textContent = "Could not load data: " + e);
 setInterval(() => load().catch(() => {}), 60000);
 </script>
